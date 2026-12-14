@@ -55,12 +55,11 @@ class LedgerAuthControllerTest extends TestCase
             'sign_count' => $storedSignCount,
         ]);
 
-        $challengeBytes = random_bytes(32);
-        $challenge = $this->encodeBase64Url($challengeBytes);
+        $challenge = $this->authenticationChallenge();
 
         $clientData = [
             'type' => 'webauthn.get',
-            'challenge' => $this->encodeBase64Url($challengeBytes),
+            'challenge' => $challenge,
             'origin' => $origin,
             'crossOrigin' => false,
         ];
@@ -81,9 +80,6 @@ class LedgerAuthControllerTest extends TestCase
 
         $response = $this
             ->withHeader('Origin', $origin)
-            ->withSession([
-                'webauthn.authentication.challenge' => $challenge,
-            ])
             ->postJson(route('ledger.passkey.login.verify'), [
                 'id' => 'credential-123',
                 'rawId' => 'credential-123',
@@ -141,8 +137,7 @@ class LedgerAuthControllerTest extends TestCase
             'sign_count' => 1,
         ]);
 
-        $challengeBytes = random_bytes(32);
-        $challenge = $this->encodeBase64Url($challengeBytes);
+        $challenge = $this->authenticationChallenge();
         $clientDataJson = json_encode([
             'type' => 'webauthn.get',
             'challenge' => $challenge,
@@ -156,9 +151,6 @@ class LedgerAuthControllerTest extends TestCase
         );
 
         $response = $this
-            ->withSession([
-                'webauthn.authentication.challenge' => $challenge,
-            ])
             ->postJson(route('ledger.passkey.login.verify'), [
                 'id' => 'credential-without-user-presence',
                 'rawId' => 'credential-without-user-presence',
@@ -224,8 +216,7 @@ class LedgerAuthControllerTest extends TestCase
             'sign_count' => $storedSignCount,
         ]);
 
-        $challengeBytes = random_bytes(32);
-        $challenge = $this->encodeBase64Url($challengeBytes);
+        $challenge = $this->authenticationChallenge();
         $clientDataJson = json_encode([
             'type' => 'webauthn.get',
             'challenge' => $challenge,
@@ -241,9 +232,6 @@ class LedgerAuthControllerTest extends TestCase
         );
 
         $response = $this
-            ->withSession([
-                'webauthn.authentication.challenge' => $challenge,
-            ])
             ->postJson(route('ledger.passkey.login.verify'), [
                 'id' => 'credential-clone',
                 'rawId' => 'credential-clone',
@@ -300,12 +288,11 @@ class LedgerAuthControllerTest extends TestCase
             'sign_count' => 1,
         ]);
 
-        $challengeBytes = random_bytes(32);
-        $challenge = $this->encodeBase64Url($challengeBytes);
+        $challenge = $this->authenticationChallenge();
 
         $clientData = [
             'type' => 'webauthn.get',
-            'challenge' => $this->encodeBase64Url($challengeBytes),
+            'challenge' => $challenge,
             'origin' => $origin,
             'crossOrigin' => false,
         ];
@@ -320,9 +307,6 @@ class LedgerAuthControllerTest extends TestCase
         $signature = sodium_crypto_sign_detached($authenticatorData.$clientDataHash, $secretKey);
 
         $response = $this
-            ->withSession([
-                'webauthn.authentication.challenge' => $challenge,
-            ])
             ->postJson(route('ledger.passkey.login.verify'), [
                 'id' => 'credential-subdirectory',
                 'rawId' => 'credential-subdirectory',
@@ -372,11 +356,10 @@ class LedgerAuthControllerTest extends TestCase
             'sign_count' => 1,
         ]);
 
-        $challengeBytes = random_bytes(32);
-        $challenge = $this->encodeBase64Url($challengeBytes);
+        $challenge = $this->authenticationChallenge();
         $clientDataJson = json_encode([
             'type' => 'webauthn.get',
-            'challenge' => $this->encodeBase64Url($challengeBytes),
+            'challenge' => $challenge,
             'origin' => $untrustedOrigin,
             'crossOrigin' => false,
         ], JSON_UNESCAPED_SLASHES);
@@ -388,9 +371,6 @@ class LedgerAuthControllerTest extends TestCase
 
         $response = $this
             ->withHeader('Origin', $untrustedOrigin)
-            ->withSession([
-                'webauthn.authentication.challenge' => $challenge,
-            ])
             ->postJson(route('ledger.passkey.login.verify'), [
                 'id' => 'credential-untrusted-origin',
                 'rawId' => 'credential-untrusted-origin',
@@ -432,7 +412,7 @@ class LedgerAuthControllerTest extends TestCase
         ]);
 
         $registrationOptions = $this
-            ->withSession(['ledger_authenticated' => true])
+            ->withLedgerSession()
             ->postJson('https://ledger.example.test/webauthn/register/options');
 
         $registrationOptions
@@ -462,7 +442,7 @@ class LedgerAuthControllerTest extends TestCase
         ]);
 
         $this
-            ->withSession(['ledger_authenticated' => true])
+            ->withLedgerSession()
             ->postJson('https://ledger.clb-biahoi.net/webauthn/register/options')
             ->assertOk()
             ->assertJsonPath('rp.id', 'clb-biahoi.net');
@@ -499,12 +479,11 @@ class LedgerAuthControllerTest extends TestCase
             'sign_count' => 2,
         ]);
 
-        $challengeBytes = random_bytes(32);
-        $challenge = $this->encodeBase64Url($challengeBytes);
+        $challenge = $this->authenticationChallenge();
 
         $clientData = [
             'type' => 'webauthn.get',
-            'challenge' => $this->encodeBase64Url($challengeBytes),
+            'challenge' => $challenge,
             'origin' => $origin,
             'crossOrigin' => false,
         ];
@@ -523,9 +502,6 @@ class LedgerAuthControllerTest extends TestCase
 
         $response = $this
             ->withHeader('Origin', $origin)
-            ->withSession([
-                'webauthn.authentication.challenge' => $challenge,
-            ])
             ->postJson(route('ledger.passkey.login.verify'), [
                 'id' => 'credential-456',
                 'rawId' => 'credential-456',
@@ -550,6 +526,13 @@ class LedgerAuthControllerTest extends TestCase
 
         $this->assertSame(2, $credential->sign_count);
         $this->assertNull($credential->last_used_at);
+    }
+
+    private function authenticationChallenge(): string
+    {
+        return $this->postJson(route('ledger.passkey.login.options'))
+            ->assertOk()
+            ->json('challenge');
     }
 
     private function encodeBase64Url(string $value): string

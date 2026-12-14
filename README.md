@@ -40,6 +40,7 @@ Web サーバーを立ち上げるには `php artisan serve` を実行します�
 | --- | --- |
 | `APP_URL` | パスキーの RP 情報や通知 URL の生成に利用します。本番では `https://clb-biahoi.net/notion_ledger_sync` のように公開 URL を設定してください。 |
 | `APP_TIMEZONE` | 月次集計の既定年月や調整フォームの表示時刻に利用します。 |
+| `SESSION_SECURE_COOKIE` | 本番では `true` が既定です。明示的に無効にすると本番の起動・デプロイが失敗します。HTTP を使うローカル開発では未設定のまま利用できます。 |
 
 ### Notion 接続
 
@@ -97,6 +98,15 @@ LEDGER_FORM_PASSWORD_HASH='$2y$...'
 
 両方が未設定または片方のみ設定されている場合、credential login は無効です。hash や元の認証情報は環境ごとに固有の値を生成し、リポジトリへのコミットや別環境での再利用は行わないでください。
 
+### パスキーの失効と利用者の変更
+
+ログイン時にサーバーが提示したパスキーだけを受け付け、認証完了時にも現在の `LEDGER_PASSKEY_USER_HANDLE` と登録先を照合します。利用者の識別子を保存していない旧バージョンのセッションは、更新後に再ログインが必要です。
+
+1. 利用者を変更する前に、新しい利用者が ID とパスワードでログインできるように準備します。以前のログイン情報も変更してください。
+2. `LEDGER_PASSKEY_USER_HANDLE` に過去に使用していない値を設定し、設定を反映します。以前の利用者のセッションでは家計簿へのアクセスやパスキーの登録ができなくなります。
+3. 新しい利用者でログインし、パスキーを登録してログインできることを確認します。
+4. 旧利用者の登録は自動削除されません。`php artisan ledger:revoke-retired-passkeys "旧ユーザーハンドル"` で対象の件数を確認し、削除を承認します。現在の利用者は削除対象にできません。削除前に識別子を再利用すると、残っていた登録が再び有効になるおそれがあります。
+
 ## 月次集計 Webhook の利用方法
 
 ```
@@ -112,7 +122,7 @@ X-Webhook-Token: <WEBHOOK_TOKEN>
 
 ## Ledger 調整フォームの使い方
 
-1. `/notion_ledger_sync/login` にアクセスし、パスキー登録またはクレデンシャルログインでサインインします。初回登録時は「端末を登録」ボタンからパスキーを作成します。【F:app/Http/Controllers/LedgerAuthController.php†L42-L118】
+1. `/notion_ledger_sync/login` にアクセスし、パスキーまたは ID とパスワードでログインします。初回は ID とパスワードでログイン後、調整フォームの「パスキー登録」ボタンからパスキーを作成します。
 2. ログイン後に表示されるフォームで今回の給与振込額、普通預金残高、手持ち現金を入力し、「調整額計算」を押すと、普通預金残高と手持ち現金の合計から Notion の対象口座の記録と今回給与を差し引いた調整額が表示されます。
 3. 「給与・調整額を家計簿に登録」をクリックすると、給与額が正の場合はカテゴリー・摘要を「給料」、種類を「収入」として登録します。調整額が非ゼロの場合は、金額の正負に応じて種類を判定し、カテゴリーを「調整」、摘要を「調整額」として登録します。どちらも `CASH_OR_SAVING`（または `services.adjustment.target_account`）で指定した口座を使用します。
 4. 使い終わったらヘッダーの「ログアウト」からセッションを終了します。【F:resources/views/ledger/adjustment.blade.php†L24-L36】
@@ -129,13 +139,27 @@ X-Webhook-Token: <WEBHOOK_TOKEN>
 6. `.env` は以下のように設定します。
 
 ```dotenv
+APP_ENV=production
+APP_DEBUG=false
 APP_URL=https://clb-biahoi.net/notion_ledger_sync
 APP_TIMEZONE=Asia/Saigon
+SESSION_SECURE_COOKIE=true
 ```
+
+既存のサーバーでも、デプロイ前に上の設定を確認してください。古い設定がキャッシュされている場合は更新前に旧版で `php artisan config:clear` を実行してください。安全でない設定が残っていると新版の Artisan も起動できません。
+
+HTTPS への転送と HSTS はホスト全体への影響を確認したうえで、共有ドメインの TLS 終端で設定します。反映後は HTTP が HTTPS に転送されること、HTTPS の応答に HSTS があり、ログイン時のセッション Cookie に `Secure`、`HttpOnly`、`SameSite=Lax` が付くことを確認してください。
 
 旧運用で使っていた `APP_URL_PREFIX=api/notion_webform` は設定しません。パスキーの RP ID は未指定で `clb-biahoi.net` が使われます。明示する場合は `LEDGER_PASSKEY_RP_ID=clb-biahoi.net` を設定してください。
 
-GitHub Actions で自動デプロイする場合は、以下の repository secrets を設定してください。
+### GitHub Actions の本番環境
+
+デプロイは保護された `main` への push でのみ起動し、そのコミットを使用します。手動実行は無効です。**マージ前**に次の設定を済ませてください。
+
+1. `main` の保護を有効にし、レビューを経た変更のみ取り込めるようにします。
+2. GitHub の Settings → Environments で `production` を作成し、Deployment branches and tags をブランチ `main` のみに制限します。本番の承認者を Required reviewers に設定します。
+3. 下表の値を `production` の Environment secrets に登録します。リポジトリや組織から他のブランチでも利用できる同じ認証情報は削除するか、このリポジトリへの提供を停止してください。ワークフローに環境名を指定するだけでは保護ルールやシークレットは移行されません。
+4. 過去の手動実行に意図しないデプロイがあった場合は、SSH 鍵や関連する認証情報を更新してください。マージ後、承認を経て対象のコミットがデプロイされたことを確認します。
 
 | Secret | 説明 |
 | --- | --- |
