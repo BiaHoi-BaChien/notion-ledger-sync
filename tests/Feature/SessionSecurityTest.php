@@ -3,30 +3,50 @@
 namespace Tests\Feature;
 
 use App\Providers\AppServiceProvider;
-use PHPUnit\Framework\Attributes\WithEnvironmentVariable;
+use PHPUnit\Framework\Attributes\DataProvider;
 use RuntimeException;
 use Tests\TestCase;
 
 class SessionSecurityTest extends TestCase
 {
-    #[WithEnvironmentVariable('SESSION_SECURE_COOKIE')]
-    public function test_production_session_cookie_is_secure_by_default_even_on_http(): void
+    public static function sessionCookieDefaults(): array
     {
+        return [
+            'local HTTP' => ['local', 'http', false],
+            'local HTTPS' => ['local', 'https', true],
+            'testing HTTP' => ['testing', 'http', false],
+            'testing HTTPS' => ['testing', 'https', true],
+            'production HTTP' => ['production', 'http', true],
+            'production HTTPS' => ['production', 'https', true],
+        ];
+    }
+
+    #[DataProvider('sessionCookieDefaults')]
+    public function test_session_cookie_secure_default(string $environment, string $scheme, bool $expectedSecure): void
+    {
+        // Laravel reads all three sources, including values loaded from .env during bootstrap.
         $server = $_SERVER;
+        $env = $_ENV;
+        $secure = getenv('SESSION_SECURE_COOKIE');
         try {
-            $_SERVER['APP_ENV'] = 'production';
-            unset($_SERVER['SESSION_SECURE_COOKIE']);
+            $_SERVER['APP_ENV'] = $environment;
+            unset($_SERVER['SESSION_SECURE_COOKIE'], $_ENV['SESSION_SECURE_COOKIE']);
+            putenv('SESSION_SECURE_COOKIE');
             config(['session' => require config_path('session.php')]);
         } finally {
             $_SERVER = $server;
+            $_ENV = $env;
+            if ($secure !== false) {
+                putenv("SESSION_SECURE_COOKIE={$secure}");
+            }
         }
 
-        $cookie = $this->get('http://localhost/login')
+        $cookie = $this->get("{$scheme}://localhost/login")
             ->assertOk()
             ->getCookie(config('session.cookie'), false);
 
         $this->assertNotNull($cookie);
-        $this->assertTrue($cookie->isSecure());
+        $this->assertSame($expectedSecure, $cookie->isSecure());
         $this->assertTrue($cookie->isHttpOnly());
         $this->assertSame('lax', $cookie->getSameSite());
     }
