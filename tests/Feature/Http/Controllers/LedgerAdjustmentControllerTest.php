@@ -33,7 +33,7 @@ class LedgerAdjustmentControllerTest extends TestCase
 
     public function test_shows_form_with_passkey_config(): void
     {
-        $response = $this->withSession(['ledger_authenticated' => true])
+        $response = $this->withLedgerSession()
             ->get('/');
 
         $response->assertOk();
@@ -60,7 +60,7 @@ class LedgerAdjustmentControllerTest extends TestCase
             'user_handle' => 'ledger-form-user',
         ]);
 
-        $response = $this->withSession(['ledger_authenticated' => true])
+        $response = $this->withLedgerSession()
             ->get('/');
 
         $response->assertOk();
@@ -71,7 +71,7 @@ class LedgerAdjustmentControllerTest extends TestCase
     public function test_calculate_validates_required_numeric_inputs(): void
     {
         $response = $this->from('/')
-            ->withSession(['ledger_authenticated' => true])
+            ->withLedgerSession()
             ->post('/calculate', []);
 
         $response->assertRedirect('/');
@@ -106,7 +106,7 @@ class LedgerAdjustmentControllerTest extends TestCase
                 ->with($result);
         });
 
-        $response = $this->withSession(['ledger_authenticated' => true])
+        $response = $this->withLedgerSession()
             ->post('/register', [
                 'salary_amount' => 500,
                 'bank_balance' => 1200,
@@ -146,7 +146,7 @@ class LedgerAdjustmentControllerTest extends TestCase
                 ->with($result);
         });
 
-        $response = $this->withSession(['ledger_authenticated' => true])
+        $response = $this->withLedgerSession()
             ->post('/register', [
                 'salary_amount' => '',
                 'bank_balance' => 1200,
@@ -187,7 +187,7 @@ class LedgerAdjustmentControllerTest extends TestCase
                 ->andThrow(new RuntimeException('API error'));
         });
 
-        $response = $this->withSession(['ledger_authenticated' => true])
+        $response = $this->withLedgerSession()
             ->post('/register', [
                 'salary_amount' => 0,
                 'bank_balance' => 1200,
@@ -205,7 +205,7 @@ class LedgerAdjustmentControllerTest extends TestCase
     {
         Config::set('services.ledger_passkey', null);
 
-        $response = $this->withSession(['ledger_authenticated' => true])
+        $response = $this->withLedgerSession()
             ->get('/');
 
         $response->assertOk();

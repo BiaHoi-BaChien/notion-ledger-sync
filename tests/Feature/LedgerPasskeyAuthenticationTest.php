@@ -2,8 +2,10 @@
 
 namespace Tests\Feature;
 
+use App\Models\LedgerCredential;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Hash;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use Tests\TestCase;
 
@@ -43,7 +45,7 @@ KEY;
 
     public function test_user_can_register_and_authenticate_with_passkey(): void
     {
-        $registerOptions = $this->withSession(['ledger_authenticated' => true])
+        $registerOptions = $this->withLedgerSession()
             ->postJson(route('ledger.passkey.register.options'))
             ->assertOk()
             ->json();
@@ -70,58 +72,111 @@ KEY;
             'public_key' => base64_encode($publicKeyDer),
         ]);
 
+        session()->forget('ledger_authenticated');
         $authenticateOptions = $this->postJson(route('ledger.passkey.login.options'))
             ->assertOk()
             ->json();
 
         $this->assertNotEmpty($authenticateOptions['allowCredentials']);
 
-        $signCount = 10;
-        $origin = rtrim((string) config('app.url', 'http://localhost'), '/');
-        $rpId = $authenticateOptions['rpId'];
-
-        $clientData = [
-            'type' => 'webauthn.get',
-            'challenge' => $authenticateOptions['challenge'],
-            'origin' => $origin,
-            'crossOrigin' => false,
-        ];
-
-        $clientDataJson = json_encode($clientData, JSON_UNESCAPED_SLASHES);
-        $clientDataEncoded = $this->base64url($clientDataJson);
-
-        $authenticatorData = hash('sha256', $rpId, true).chr(0x01).pack('N', $signCount);
-        $authenticatorDataEncoded = $this->base64url($authenticatorData);
-
-        $clientDataHash = hash('sha256', $clientDataJson, true);
-        $signature = sodium_crypto_sign_detached($authenticatorData.$clientDataHash, $secretKey);
-        $signatureEncoded = $this->base64url($signature);
-
-        $this->postJson(route('ledger.passkey.login.verify'), [
-            'id' => $rawId,
-            'rawId' => $rawId,
-            'type' => 'public-key',
-            'challenge' => $authenticateOptions['challenge'],
-            'response' => [
-                'clientDataJSON' => $clientDataEncoded,
-                'authenticatorData' => $authenticatorDataEncoded,
-                'signature' => $signatureEncoded,
-                'userHandle' => $this->base64url($userHandle),
-            ],
-        ])->assertOk()->assertJsonStructure(['redirect']);
+        $payload = $this->authenticationPayload($authenticateOptions, $rawId, $secretKey, $userHandle);
+        $this->postJson(route('ledger.passkey.login.verify'), $payload)
+            ->assertOk()->assertJsonStructure(['redirect']);
 
         $this->assertTrue(session()->get('ledger_authenticated'));
+        $this->assertSame($userHandle, session()->get('ledger_user_handle'));
 
         $this->assertDatabaseHas('ledger_credentials', [
             'credential_id' => $rawId,
-            'sign_count' => $signCount,
+            'sign_count' => 10,
         ]);
+    }
+
+    public static function retiredHandles(): array
+    {
+        return [
+            'old handle supplied' => ['old-user'],
+            'handle omitted by authenticator' => [null],
+        ];
+    }
+
+    #[DataProvider('retiredHandles')]
+    public function test_authentication_rejects_a_retired_credential(?string $handle): void
+    {
+        config(['services.ledger_passkey.user_handle' => 'new-user']);
+        $active = LedgerCredential::factory()->create(['user_handle' => 'new-user']);
+        [$retired, $secret] = $this->createPasskey('old-user');
+
+        $options = $this->postJson(route('ledger.passkey.login.options'))->assertOk()->json();
+        $this->assertSame([$active->credential_id], array_column($options['allowCredentials'], 'id'));
+
+        $payload = $this->authenticationPayload($options, $retired->credential_id, $secret, $handle);
+        $this->assertRejectedPasskey($retired, $payload, 'id');
+    }
+
+    public function test_authentication_rejects_a_credential_added_after_options_were_issued(): void
+    {
+        $handle = config('services.ledger_passkey.user_handle');
+        LedgerCredential::factory()->create(['user_handle' => $handle]);
+        $options = $this->postJson(route('ledger.passkey.login.options'))->assertOk()->json();
+        [$late, $secret] = $this->createPasskey($handle);
+
+        $payload = $this->authenticationPayload($options, $late->credential_id, $secret, null);
+        $this->assertRejectedPasskey($late, $payload, 'id');
+
+        $fresh = $this->postJson(route('ledger.passkey.login.options'))->assertOk()->json();
+        $freshPayload = $this->authenticationPayload($fresh, $late->credential_id, $secret, null);
+        $this->postJson(route('ledger.passkey.login.verify'), $freshPayload)
+            ->assertOk()
+            ->assertSessionHas('ledger_authenticated', true);
+    }
+
+    public function test_authentication_rejects_legacy_challenge_without_credential_scope(): void
+    {
+        [$credential, $secret] = $this->createPasskey(config('services.ledger_passkey.user_handle'));
+        $options = $this->postJson(route('ledger.passkey.login.options'))->assertOk()->json();
+        $this->withSession(['webauthn.authentication' => ['challenge' => $options['challenge']]]);
+
+        $payload = $this->authenticationPayload($options, $credential->credential_id, $secret, null);
+        $this->assertRejectedPasskey($credential, $payload, 'challenge');
+    }
+
+    public function test_authentication_rejects_a_challenge_after_handle_rotation(): void
+    {
+        config(['services.ledger_passkey.user_handle' => 'old-user']);
+        [$credential, $secret] = $this->createPasskey('old-user');
+        $options = $this->postJson(route('ledger.passkey.login.options'))->assertOk()->json();
+        config(['services.ledger_passkey.user_handle' => 'new-user']);
+
+        $payload = $this->authenticationPayload($options, $credential->credential_id, $secret, 'old-user');
+        $this->assertRejectedPasskey($credential, $payload, 'challenge');
+    }
+
+    public function test_authentication_rechecks_credential_ownership_after_issuing_options(): void
+    {
+        config(['services.ledger_passkey.user_handle' => 'current-user']);
+        [$credential, $secret] = $this->createPasskey('current-user');
+        $options = $this->postJson(route('ledger.passkey.login.options'))->assertOk()->json();
+        $credential->update(['user_handle' => 'other-user']);
+
+        $payload = $this->authenticationPayload($options, $credential->credential_id, $secret, 'other-user');
+        $this->assertRejectedPasskey($credential, $payload, 'id');
+    }
+
+    public function test_authentication_rejects_inconsistent_credential_ids(): void
+    {
+        [$credential, $secret] = $this->createPasskey(config('services.ledger_passkey.user_handle'));
+        $options = $this->postJson(route('ledger.passkey.login.options'))->assertOk()->json();
+        $payload = $this->authenticationPayload($options, $credential->credential_id, $secret, null);
+        $payload['id'] = $this->base64url('different-id');
+
+        $this->assertRejectedPasskey($credential, $payload, 'id');
     }
 
     #[RequiresPhpExtension('openssl')]
     public function test_user_can_authenticate_with_es256_passkey(): void
     {
-        $registerOptions = $this->withSession(['ledger_authenticated' => true])
+        $registerOptions = $this->withLedgerSession()
             ->postJson(route('ledger.passkey.register.options'))
             ->assertOk()
             ->json();
@@ -194,7 +249,7 @@ KEY;
 
     public function test_authentication_fails_with_mismatched_challenge(): void
     {
-        $registerOptions = $this->withSession(['ledger_authenticated' => true])
+        $registerOptions = $this->withLedgerSession()
             ->postJson(route('ledger.passkey.register.options'))
             ->assertOk()
             ->json();
@@ -232,7 +287,7 @@ KEY;
 
     public function test_registration_rejects_mismatched_origin(): void
     {
-        $registerOptions = $this->withSession(['ledger_authenticated' => true])
+        $registerOptions = $this->withLedgerSession()
             ->postJson(route('ledger.passkey.register.options'))
             ->assertOk()
             ->json();
@@ -263,7 +318,7 @@ KEY;
 
     public function test_registration_rejects_mismatched_rp_id(): void
     {
-        $registerOptions = $this->withSession(['ledger_authenticated' => true])
+        $registerOptions = $this->withLedgerSession()
             ->postJson(route('ledger.passkey.register.options'))
             ->assertOk()
             ->json();
@@ -330,6 +385,53 @@ KEY;
 
         $response->assertRedirect(route('adjustment.form'));
         $this->assertTrue(session()->get('ledger_authenticated'));
+        $this->get(route('adjustment.form'))->assertOk();
+
+        config(['services.ledger_passkey.user_handle' => 'replacement-user']);
+        $this->get(route('adjustment.form'))
+            ->assertRedirect(route('ledger.login.form'))
+            ->assertSessionMissing('ledger_authenticated')
+            ->assertSessionMissing('ledger_user_handle');
+    }
+
+    public function test_registration_cannot_be_completed_by_a_previous_operator(): void
+    {
+        config(['services.ledger_passkey.user_handle' => 'previous-user']);
+        $this->withLedgerSession()
+            ->postJson(route('ledger.passkey.register.options'))
+            ->assertOk();
+
+        config(['services.ledger_passkey.user_handle' => 'next-user']);
+        $this->postJson(route('ledger.passkey.register.store'))
+            ->assertRedirect(route('ledger.login.form'))
+            ->assertSessionMissing('webauthn.registration.challenge')
+            ->assertSessionMissing('ledger_authenticated');
+
+        $this->assertDatabaseCount('ledger_credentials', 0);
+    }
+
+    public function test_pre_upgrade_sessions_require_a_new_login(): void
+    {
+        $this->withSession(['ledger_authenticated' => true])
+            ->get(route('ledger.login.form'))
+            ->assertOk()
+            ->assertSessionMissing('ledger_authenticated');
+    }
+
+    public function test_reauthentication_after_an_expired_post_returns_to_the_form(): void
+    {
+        config([
+            'services.ledger_form.username_hash' => Hash::make('operator'),
+            'services.ledger_form.password_hash' => Hash::make('test-password'),
+        ]);
+        $this->withSession(['ledger_authenticated' => true])
+            ->post(route('adjustment.register'))
+            ->assertRedirect(route('ledger.login.form'));
+
+        $this->post(route('ledger.credentials.login'), [
+            'username' => 'operator',
+            'password' => 'test-password',
+        ])->assertRedirect(route('adjustment.form'));
     }
 
     public function test_authentication_fails_with_invalid_credentials(): void
@@ -347,6 +449,57 @@ KEY;
         $response->assertRedirect(route('ledger.login.form'));
         $response->assertSessionHasErrors('username');
         $this->assertFalse(session()->get('ledger_authenticated', false));
+    }
+
+    /** @return array{LedgerCredential, string} */
+    private function createPasskey(string $handle): array
+    {
+        $keyPair = sodium_crypto_sign_keypair();
+        $publicKey = sodium_crypto_sign_publickey($keyPair);
+        $credential = LedgerCredential::factory()->create([
+            'user_handle' => $handle,
+            'public_key' => base64_encode($this->ed25519PublicKeyToDer($publicKey)),
+            'sign_count' => 1,
+        ]);
+
+        return [$credential, sodium_crypto_sign_secretkey($keyPair)];
+    }
+
+    private function assertRejectedPasskey(LedgerCredential $credential, array $payload, string $field): void
+    {
+        $this->postJson(route('ledger.passkey.login.verify'), $payload)
+            ->assertStatus(422)
+            ->assertJsonValidationErrors($field)
+            ->assertSessionMissing('ledger_authenticated');
+
+        $credential->refresh();
+        $this->assertSame(1, $credential->sign_count);
+        $this->assertNull($credential->last_used_at);
+    }
+
+    private function authenticationPayload(array $options, string $rawId, string $secretKey, ?string $userHandle): array
+    {
+        $clientDataJson = json_encode([
+            'type' => 'webauthn.get',
+            'challenge' => $options['challenge'],
+            'origin' => rtrim((string) config('app.url', 'http://localhost'), '/'),
+            'crossOrigin' => false,
+        ], JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+        $authenticatorData = hash('sha256', $options['rpId'], true).chr(0x01).pack('N', 10);
+        $signature = sodium_crypto_sign_detached($authenticatorData.hash('sha256', $clientDataJson, true), $secretKey);
+
+        return [
+            'id' => $rawId,
+            'rawId' => $rawId,
+            'type' => 'public-key',
+            'challenge' => $options['challenge'],
+            'response' => [
+                'clientDataJSON' => $this->base64url($clientDataJson),
+                'authenticatorData' => $this->base64url($authenticatorData),
+                'signature' => $this->base64url($signature),
+                'userHandle' => $userHandle === null ? null : $this->base64url($userHandle),
+            ],
+        ];
     }
 
     /**

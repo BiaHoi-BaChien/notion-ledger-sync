@@ -7,6 +7,7 @@ use App\Services\WebAuthn\AssertionValidator;
 use App\Services\WebAuthn\Exceptions\AssertionValidationException;
 use App\Services\WebAuthn\Exceptions\RegistrationValidationException;
 use App\Services\WebAuthn\RegistrationValidator;
+use App\Support\LedgerSession;
 use App\Support\PasskeyConfig;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
@@ -26,7 +27,7 @@ class LedgerAuthController extends Controller
 
     public function show(Request $request): View|RedirectResponse
     {
-        if ($request->session()->get('ledger_authenticated', false)) {
+        if (LedgerSession::authenticated($request)) {
             return redirect()->intended(route('adjustment.form'));
         }
 
@@ -68,15 +69,14 @@ class LedgerAuthController extends Controller
             ]);
         }
 
-        $request->session()->regenerate();
-        $request->session()->put('ledger_authenticated', true);
+        LedgerSession::login($request);
 
         return redirect()->intended(route('adjustment.form'));
     }
 
     public function beginRegistration(Request $request): JsonResponse
     {
-        if (! $request->session()->get('ledger_authenticated', false)) {
+        if (! LedgerSession::authenticated($request)) {
             abort(403, 'パスキーを登録するには先にログインしてください。');
         }
 
@@ -120,7 +120,7 @@ class LedgerAuthController extends Controller
 
     public function finishRegistration(Request $request): JsonResponse
     {
-        if (! $request->session()->get('ledger_authenticated', false)) {
+        if (! LedgerSession::authenticated($request)) {
             abort(403, 'パスキーを登録するには先にログインしてください。');
         }
 
@@ -206,11 +206,11 @@ class LedgerAuthController extends Controller
         $config = $this->getPasskeyConfig($request);
 
         $challenge = $this->encodeBase64Url(random_bytes(32));
-        $request->session()->put('webauthn.authentication.challenge', $challenge);
 
         $allowCredentials = LedgerCredential::query()
             ->where('user_handle', $config['user_handle'])
             ->get()
+            ->filter(static fn (LedgerCredential $credential): bool => $credential->user_handle === $config['user_handle'])
             ->map(static function (LedgerCredential $credential): array {
                 return [
                     'type' => $credential->type,
@@ -219,6 +219,12 @@ class LedgerAuthController extends Controller
                 ];
             })
             ->values();
+
+        $request->session()->put('webauthn.authentication', [
+            'challenge' => $challenge,
+            'user_handle' => $config['user_handle'],
+            'credential_ids' => $allowCredentials->pluck('id')->all(),
+        ]);
 
         return response()->json([
             'challenge' => $challenge,
@@ -253,10 +259,14 @@ class LedgerAuthController extends Controller
             throw $exception;
         }
 
-        $sessionChallenge = $request->session()->pull('webauthn.authentication.challenge');
+        $authentication = $request->session()->pull('webauthn.authentication');
+        $sessionChallenge = $authentication['challenge'] ?? null;
 
-        if (! is_string($sessionChallenge)) {
-            $this->logDebug('Ledger passkey authentication failed: missing session challenge.');
+        if (! is_string($sessionChallenge)
+            || ($authentication['user_handle'] ?? null) !== $config['user_handle']
+            || ! is_array($authentication['credential_ids'] ?? null)
+        ) {
+            $this->logDebug('Ledger passkey authentication failed: missing or expired authentication options.');
 
             throw ValidationException::withMessages([
                 'challenge' => '認証用チャレンジが期限切れです。再試行してください。',
@@ -274,11 +284,23 @@ class LedgerAuthController extends Controller
             ]);
         }
 
+        if (! hash_equals($validated['id'], $validated['rawId'])
+            || ! in_array($validated['rawId'], $authentication['credential_ids'], true)
+        ) {
+            throw ValidationException::withMessages([
+                'id' => 'この認証で使用できないパスキーです。',
+            ]);
+        }
+
         $credential = LedgerCredential::query()
+            ->where('user_handle', $config['user_handle'])
             ->where('credential_id', $validated['rawId'])
             ->first();
 
-        if ($credential === null) {
+        if ($credential === null
+            || $credential->credential_id !== $validated['rawId']
+            || $credential->user_handle !== $config['user_handle']
+        ) {
             $this->logDebug('Ledger passkey authentication failed: credential not found.', [
                 'credential_id' => $validated['rawId'],
             ]);
@@ -315,7 +337,7 @@ class LedgerAuthController extends Controller
                     'signature' => $validated['response']['signature'],
                 ],
                 [
-                    'challenge' => $validated['challenge'],
+                    'challenge' => $sessionChallenge,
                     'rp_id' => $config['rp_id'],
                     'origin' => $this->resolveExpectedOrigin($request),
                 ]
@@ -355,8 +377,7 @@ class LedgerAuthController extends Controller
             'updated_sign_count' => $credential->sign_count,
         ]);
 
-        $request->session()->regenerate();
-        $request->session()->put('ledger_authenticated', true);
+        LedgerSession::login($request);
 
         return response()->json([
             'redirect' => route('adjustment.form'),

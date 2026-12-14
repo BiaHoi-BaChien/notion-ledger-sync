@@ -77,13 +77,13 @@ class RateLimitTest extends TestCase
     {
         for ($attempt = 0; $attempt < 5; $attempt++) {
             $this->withServerVariables(['REMOTE_ADDR' => '192.0.2.30'])
-                ->withSession(['ledger_authenticated' => true])
+                ->withLedgerSession()
                 ->postJson(route('ledger.passkey.register.options'))
                 ->assertOk();
         }
 
         $this->withServerVariables(['REMOTE_ADDR' => '192.0.2.30'])
-            ->withSession(['ledger_authenticated' => true])
+            ->withLedgerSession()
             ->postJson(route('ledger.passkey.register.options'))
             ->assertTooManyRequests();
     }

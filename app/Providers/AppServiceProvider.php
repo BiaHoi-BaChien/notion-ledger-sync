@@ -11,6 +11,7 @@ use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\ServiceProvider;
 use Illuminate\Support\Str;
+use RuntimeException;
 use Throwable;
 
 class AppServiceProvider extends ServiceProvider
@@ -22,6 +23,10 @@ class AppServiceProvider extends ServiceProvider
 
     public function boot(): void
     {
+        if ($this->app->isProduction() && config('session.secure') !== true) {
+            throw new RuntimeException('Production requires SESSION_SECURE_COOKIE=true.');
+        }
+
         $this->configureRateLimiting();
         $this->ensureSqliteDatabaseFileExists();
         $this->ensureLedgerCredentialsTableExists();
